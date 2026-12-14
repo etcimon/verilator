@@ -1,6 +1,7 @@
 // -*- mode: C++; c-file-style: "cc-mode" -*-
 //*************************************************************************
 // DESCRIPTION: Verilator: Emit C++ for tree
+// Modified by: Etienne Cimon (opt-in assignment, ownership and origin observations)
 //
 // Code available from: https://verilator.org
 //
@@ -18,12 +19,15 @@
 #include "verilatedos.h"
 
 #include "V3Ast.h"
+#include "V3DfgLineage.h"
 #include "V3EmitC.h"
 #include "V3EmitCFunc.h"
+#include "V3File.h"
 #include "V3Global.h"
 #include "V3String.h"
 #include "V3UniqueNames.h"
 
+#include <fstream>
 #include <map>
 #include <set>
 #include <vector>
@@ -154,6 +158,178 @@ public:
 
 //######################################################################
 // Internal EmitC implementation
+
+// Final scalar stores. Level 2 also describes read-only wide word selections;
+// pass their bases by reference, never evaluate a conditional index eagerly.
+class EmitEpoch final : VNVisitor {
+    const unsigned m_level;
+    bool m_ok = true;
+    string m_reads;
+    string m_ops;
+    void visit(AstWordSel* nodep) override {
+        AstVarRef* const refp = VN_CAST(nodep->fromp(), VarRef);
+        if (m_level < 2 || !refp || !refp->access().isReadOnly() || !nodep->isPure()) {
+            m_ok = false;
+            return;
+        }
+        const AstVar* const vp = refp->varp();
+        // Late expansion temporaries may lack isFuncLocal. Consumers must
+        // additionally resolve an unqualified temp in the emitted function.
+        const bool local = refp->selfPointer().empty() && vp->varType() == VVarType::STMTTEMP;
+        AstNodeDType* typep = vp->dtypep()->skipRefp();
+        while (VN_IS(typep, PackArrayDType)) typep = typep->subDTypep()->skipRefp();
+        if ((!local && refp->selfPointer() != "this") || vp->isStatic() || vp->isIfaceRef()
+            || !VN_IS(typep, BasicDType) || !vp->isBitLogic() || !vp->isWide()) {
+            m_ok = false;
+            return;
+        }
+        m_ops += ".WORDSEL";
+        m_reads += string{local ? " local:" : " wide:"} + vp->nameProtect();
+        iterate(nodep->bitp());
+    }
+    void visit(AstVarRef* nodep) override {
+        if (!scalar(nodep) || !nodep->access().isReadOnly()) m_ok = false;
+        if (m_ok) m_reads += " " + identity(nodep);
+    }
+    void visit(AstNode* nodep) override {
+        if (!m_ok) return;
+        if (!(VN_IS(nodep, Const) || VN_IS(nodep, And) || VN_IS(nodep, Or)
+              || VN_IS(nodep, Xor) || VN_IS(nodep, Not) || VN_IS(nodep, Cond)
+              || VN_IS(nodep, Eq) || VN_IS(nodep, Neq) || VN_IS(nodep, Lt)
+              || VN_IS(nodep, Gt) || VN_IS(nodep, Lte) || VN_IS(nodep, Gte)
+              || VN_IS(nodep, Add) || VN_IS(nodep, Sub) || VN_IS(nodep, ShiftL)
+              || VN_IS(nodep, ShiftR) || VN_IS(nodep, CCast) || VN_IS(nodep, Extend)
+              || VN_IS(nodep, RedXor) || VN_IS(nodep, RedOr) || VN_IS(nodep, RedAnd)
+              || (m_level >= 2 && VN_IS(nodep, Mul)))
+            || !nodep->isPure() || nodep->isWide()) {
+            m_ok = false;
+            return;
+        }
+        if (!VN_IS(nodep, Const)) m_ops += string{"."} + nodep->typeName();
+        iterateChildrenConst(nodep);
+    }
+    bool scalar(AstVarRef* refp) const {
+        const AstVar* const varp = refp->varp();
+        const bool member = refp->selfPointer() == "this" && !varp->isFuncLocal();
+        const bool local = m_level >= 3 && refp->selfPointer().empty() && varp->isFuncLocal();
+        return (member || local) && !varp->isStatic()
+               && !varp->isIfaceRef() && VN_IS(varp->dtypep(), BasicDType)
+               && varp->isBitLogic() && !varp->isWide();
+    }
+    static string identity(AstVarRef* refp) {
+        return string{refp->varp()->isFuncLocal() ? "tmp:" : ""} + refp->varp()->nameProtect();
+    }
+public:
+    explicit EmitEpoch(unsigned level)
+        : m_level{level} {}
+    string describe(AstNodeAssign* nodep) {
+        AstVarRef* const wp = VN_CAST(nodep->lhsp(), VarRef);
+        // Delayed assignments have already been scheduled. Cache only the
+        // scalar RHS; preserve the emitted store at its original position.
+        if (!(VN_IS(nodep, Assign) || VN_IS(nodep, AssignDly)) || nodep->timingControlp()
+            || !wp || !scalar(wp)
+            || !wp->access().isWriteOnly()) return "";
+        iterate(nodep->rhsp());
+        return m_ok ? identity(wp) + " ops" + m_ops + m_reads : "";
+    }
+};
+
+// Observe the final scheduled AST before emission splits it into translation
+// units. Declaration identity alone does not distinguish replicated objects.
+class EmitOwners final : VNVisitor {
+    std::ostream& m_os;
+    std::map<const AstVar*, size_t> m_vars;
+    std::map<const AstCFunc*, size_t> m_funcs;
+    AstVar* m_destp = nullptr;
+    int m_word = -1;
+    const AstNode* m_maskedp = nullptr;
+    uint32_t m_mask = 0;
+
+    size_t id(const AstCFunc* fp) { return m_funcs.emplace(fp, m_funcs.size()).first->second; }
+    void visit(AstNode* nodep) override {
+        if (VN_IS(nodep, CStmt) || VN_IS(nodep, CExpr) || VN_IS(nodep, CMethodCall)) {
+            m_os << "B\t" << nodep->typeName() << '\n';
+        }
+        iterateChildrenConst(nodep);
+    }
+    void visit(AstCCall* nodep) override {
+        m_os << "C\t" << id(nodep->funcp()) << '\t' << nodep->selfPointer() << '\n';
+        iterateChildrenConst(nodep);
+    }
+    void visit(AstNodeAssign* nodep) override {
+        AstVar* const prevp = m_destp;
+        AstNode* lhsp = nodep->lhsp();
+        if (AstWordSel* const selp = VN_CAST(lhsp, WordSel)) lhsp = selp->fromp();
+        AstVarRef* const refp = VN_CAST(lhsp, VarRef);
+        m_destp = refp ? refp->varp() : nullptr;
+        iterateChildrenConst(nodep);
+        m_destp = prevp;
+    }
+    void visit(AstAnd* nodep) override {
+        // Record only direct constant masks, not inferred demands through
+        // shifts, arithmetic, or a variable selection.
+        AstConst* const cp = VN_CAST(nodep->lhsp(), Const);
+        if (!cp || cp->width() > 32 || cp->num().isFourState()) {
+            iterateChildrenConst(nodep);
+            return;
+        }
+        const AstNode* const prevp = m_maskedp;
+        const uint32_t prev = m_mask;
+        m_maskedp = nodep->rhsp();
+        m_mask = cp->toUInt();
+        iterateChildrenConst(nodep);
+        m_maskedp = prevp;
+        m_mask = prev;
+    }
+    void visit(AstWordSel* nodep) override {
+        if (VN_IS(nodep->fromp(), VarRef) && VN_IS(nodep->bitp(), Const)) {
+            const int prev = m_word;
+            const AstNode* const prevp = m_maskedp;
+            if (m_maskedp == nodep) m_maskedp = nodep->fromp();
+            m_word = nodep->bitConst();
+            iterate(nodep->fromp());
+            m_word = prev;
+            m_maskedp = prevp;
+        } else {
+            m_os << "B\tWORDSEL\n";
+            iterateChildrenConst(nodep);
+        }
+    }
+    void visit(AstVarRef* nodep) override {
+        AstVar* const vp = nodep->varp();
+        if (vp->isFuncLocal() && !vp->isStatic()) return;
+        const bool simple = !vp->isStatic() && !vp->isIfaceRef()
+                            && VN_IS(vp->dtypep(), BasicDType) && vp->isBitLogic();
+        const size_t key = m_vars.emplace(vp, m_vars.size()).first->second;
+        // A same-declaration read on the RHS is a possible partial update,
+        // never evidence that the assignment defines all destination bits.
+        m_os << "V\t" << key << '\t' << vp->nameProtect() << '\t' << nodep->selfPointer()
+             << '\t' << (nodep->access().isReadOnly() ? 'R'
+                         : nodep->access().isWriteOnly() ? 'W' : 'X')
+             << '\t' << m_word << '\t' << (vp == m_destp && !nodep->access().isWriteOnly())
+             << '\t' << simple << '\t';
+        if (m_maskedp == nodep) m_os << m_mask;
+        m_os << '\n';
+    }
+    explicit EmitOwners(std::ostream& os)
+        : m_os{os} {}
+
+public:
+    static void dump() {
+        const string path = v3Global.opt.makeDir() + "/" + v3Global.opt.prefix() + "__owners.tsv";
+        const std::unique_ptr<std::ofstream> osp{V3File::new_ofstream(path)};
+        if (osp->fail()) v3fatal("Can't write " << path);
+        EmitOwners visitor{*osp};
+        *osp << "sentinel-owners-1\n";
+        v3Global.rootp()->foreach([&](AstCFunc* fp) {
+            *osp << "F\t" << visitor.id(fp) << '\t' << EmitCBaseVisitor::funcNameProtect(fp)
+                 << '\t' << fp->slow() << '\t' << fp->isLoose() << '\n';
+            visitor.iterateChildrenConst(fp);
+        });
+        osp->flush();
+        if (osp->fail()) v3fatal("Failed writing " << path);
+    }
+};
 
 class EmitCImp final : EmitCFunc {
     // MEMBERS
@@ -354,6 +530,20 @@ class EmitCImp final : EmitCFunc {
     void emitSavableImp(const AstNodeModule* modp) {
         if (v3Global.opt.savable()) {
             puts("\n// Savable\n");
+            // Place a computed checksum to ensure proper structure save/restore formatting
+            // OK if this hash includes some things we won't dump, since
+            // just looking for loading the wrong model
+            // Computed once, before either function is emitted: emitting the
+            // serialize members can lazily extend stmtsp(), which would
+            // otherwise make the deserialize checkval differ and break restore.
+            VHashSha256 hash;
+            for (AstNode* nodep = modp->stmtsp(); nodep; nodep = nodep->nextp()) {
+                if (const AstVar* const varp = VN_CAST(nodep, Var)) {
+                    hash.insert(varp->name());
+                    hash.insert(varp->dtypep()->width());
+                }
+            }
+            const uint64_t checkval = static_cast<uint64_t>(hash.digestUInt64());
             for (int de = 0; de < 2; ++de) {
                 const string classname = de ? "VerilatedDeserialize" : "VerilatedSerialize";
                 const string funcname = de ? "__Vdeserialize" : "__Vserialize";
@@ -361,18 +551,7 @@ class EmitCImp final : EmitCFunc {
                 // NOLINTNEXTLINE(performance-inefficient-string-concatenation)
                 puts("void " + prefixNameProtect(modp) + "::" + protect(funcname) + "(" + classname
                      + "& os) {\n");
-                // Place a computed checksum to ensure proper structure save/restore formatting
-                // OK if this hash includes some things we won't dump, since
-                // just looking for loading the wrong model
-                VHashSha256 hash;
-                for (AstNode* nodep = modp->stmtsp(); nodep; nodep = nodep->nextp()) {
-                    if (const AstVar* const varp = VN_CAST(nodep, Var)) {
-                        hash.insert(varp->name());
-                        hash.insert(varp->dtypep()->width());
-                    }
-                }
-                ofp()->printf("uint64_t __Vcheckval = 0x%" PRIx64 "ULL;\n",
-                              static_cast<uint64_t>(hash.digestUInt64()));
+                ofp()->printf("uint64_t __Vcheckval = 0x%" PRIx64 "ULL;\n", checkval);
                 if (de) {
                     puts("os.readAssert(__Vcheckval);\n");
                 } else {
@@ -534,6 +713,52 @@ class EmitCImp final : EmitCFunc {
     }
 
     // VISITORS
+    void visit(AstNodeAssign* nodep) override {
+        string origins;
+        string routes;
+        string windows;
+        if (m_lineage) {
+            const auto& table = V3DfgLineage::origins();
+            std::set<const FileLine*> seen;
+            nodep->rhsp()->foreach([&](const AstNodeExpr* exprp) {
+                const auto it = table.find(exprp->fileline());
+                if (it == table.end()) return;
+                const auto& origin = it->second;
+                const bool same = origin.op == exprp->type() && origin.width == exprp->width();
+                // V3Expand replaces routing nodes with shifts, masks and word accesses.
+                // Inherited FileLines are context, not surviving operations.
+                if (m_routes) {
+                    const string& op = origin.dfgOp;
+                    const bool fixed = op == "SEL" || op == "CONCAT";
+                    const bool window = op == "MUX" || op == "SHIFTL" || op == "SHIFTR"
+                                        || op == "SHIFTRS";
+                    if ((window || (fixed && !same)) && seen.insert(exprp->fileline()).second) {
+                        (fixed ? routes : windows) += " " + origin.snapshot + ":"
+                                                     + cvtToStr(origin.vertex) + ":" + op
+                                                     + ":" + cvtToStr(origin.width);
+                    }
+                }
+                if (!same || origin.dfgOp != exprp->typeName()) return;
+                origins += " " + origin.snapshot + ":" + cvtToStr(origin.vertex) + ":"
+                           + exprp->typeName() + ":" + cvtToStr(origin.width);
+            });
+        }
+        if (!windows.empty()) puts("// VL_WINDOWS" + windows + "\n");
+        if (!routes.empty()) puts("// VL_ROUTES" + routes + "\n");
+        if (!origins.empty()) puts("// VL_ORIGINS" + origins + "\n");
+        string epoch;
+        if (m_epoch && m_cfuncp && m_cfuncp->isLoose() && !m_cfuncp->isStatic()
+            && nodep->backp()
+            && (VN_IS(nodep->backp(), CFunc) || VN_IS(nodep->backp(), NodeStmt))) {
+            epoch = EmitEpoch{m_epoch}.describe(nodep);
+        }
+        if (!epoch.empty()) puts("// VL_EPOCH " + epoch + "\n");
+        EmitCFunc::visit(nodep);
+        if (!epoch.empty()) puts("// VL_EPOCH_END\n");
+        if (!origins.empty()) puts("// VL_ORIGINS_END\n");
+        if (!routes.empty()) puts("// VL_ROUTES_END\n");
+        if (!windows.empty()) puts("// VL_WINDOWS_END\n");
+    }
     void visit(AstCFunc* nodep) override {
         if (splitNeeded()) {
             // Splitting file, so using parallel build.
@@ -547,10 +772,17 @@ class EmitCImp final : EmitCFunc {
         EmitCFunc::visit(nodep);
     }
 
+    const unsigned m_epoch;
+    const bool m_lineage;
+    const bool m_routes;
     explicit EmitCImp(const AstNodeModule* modp, bool slow, std::deque<AstCFile*>& cfilesr)
         : m_fileModp{modp}
         , m_slow{slow}
-        , m_cfilesr{cfilesr} {
+        , m_cfilesr{cfilesr}
+        , m_epoch{!slow && !v3Global.opt.systemC() && !v3Global.opt.mtasks()
+                      ? v3Global.opt.dumpLevel("sentinelepoch") : 0}
+        , m_lineage{!slow && v3Global.opt.dumpLevel("sentinellineage")}
+        , m_routes{m_lineage && v3Global.opt.dumpLevel("sentinellineage") >= 2} {
         UINFO(5, "  Emitting implementation of " << prefixNameProtect(modp) << endl);
 
         m_modp = modp;
@@ -925,6 +1157,10 @@ void V3EmitC::emitcImp() {
     UINFO(2, __FUNCTION__ << ": " << endl);
     // Make parent module pointers available.
     const EmitCParentModule emitCParentModule;
+    if (v3Global.opt.dumpLevel("sentinelowners") && !v3Global.opt.protectIds()
+        && !v3Global.opt.systemC() && !v3Global.opt.mtasks()) {
+        EmitOwners::dump();
+    }
     std::list<std::deque<AstCFile*>> cfiles;
 
     // Process each module in turn

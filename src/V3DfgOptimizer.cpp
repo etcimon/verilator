@@ -1,6 +1,7 @@
 // -*- mode: C++; c-file-style: "cc-mode" -*-
 //*************************************************************************
 // DESCRIPTION: Verilator: Dataflow based optimization of combinational logic
+// Modified by: Etienne Cimon (Sentinel graph snapshots and aligned payload lowering)
 //
 // Code available from: https://verilator.org
 //
@@ -26,6 +27,7 @@
 #include "V3Ast.h"
 #include "V3AstUserAllocator.h"
 #include "V3Dfg.h"
+#include "V3DfgLineage.h"
 #include "V3DfgPasses.h"
 #include "V3Error.h"
 #include "V3File.h"
@@ -38,6 +40,78 @@
 #include <vector>
 
 VL_DEFINE_DEBUG_FUNCTIONS;
+
+// ((zero_extend(payload) << position) >> amount), logical shifts only.
+// Keep every result bit (including sticky inputs), but never build the wide left operand.
+static unsigned alignPayloads(DfgGraph& graph) {
+    unsigned applied = 0;
+    for (DfgVertex *vp = graph.opVerticesBeginp(), *nextp; vp; vp = nextp) {
+        nextp = vp->verticesNext();
+        auto* const rightp = vp->cast<DfgShiftR>();
+        if (!rightp || !rightp->hasSinks() || rightp->width() <= 64 || rightp->width() > 128)
+            continue;
+        const unsigned width = rightp->width();
+        auto* const leftp = rightp->lhsp()->cast<DfgShiftL>();
+        DfgVertex* const amountp = rightp->rhsp();
+        if (!leftp || leftp->width() != width || leftp->hasMultipleSinks()
+            || amountp->is<DfgConst>() || amountp->width() > 16)
+            continue;
+        auto* const padp = leftp->lhsp()->cast<DfgConcat>();
+        auto* const posp = leftp->rhsp()->cast<DfgConst>();
+        if (!padp || padp->width() != width || padp->hasMultipleSinks()
+            || !padp->lhsp()->isZero() || !posp || posp->num().isFourState()
+            || posp->width() > 32)
+            continue;
+        DfgVertex* const payloadp = padp->rhsp();
+        const unsigned pos = posp->num().toUInt();
+        if (payloadp->width() > 32 || !pos || pos > width - payloadp->width()) continue;
+
+        FileLine* const flp = vp->fileline();
+        const auto concat = [&](DfgVertex* highp, DfgVertex* lowp) {
+            auto* const cp = new DfgConcat{
+                graph, flp, DfgVertex::dtypeForWidth(highp->width() + lowp->width())};
+            cp->lhsp(highp);
+            cp->rhsp(lowp);
+            return cp;
+        };
+        const auto extend = [&](DfgVertex* p) -> DfgVertex* {
+            if (p->width() == 32) return p;
+            return concat(new DfgConst{graph, flp, 32 - p->width()}, p);
+        };
+        DfgVertex* const seedp = concat(extend(payloadp), new DfgConst{graph, flp, 32});
+        DfgVertex* const countp = extend(amountp);
+        DfgVertex* resultp = nullptr;
+        for (unsigned bit = 0; bit < width; bit += 32) {
+            const unsigned bits = std::min(32U, width - bit);
+            // Output bit 'bit' reads payload[bit + amount - pos]. Bias by 32
+            // into the seed. Negative windows wrap above 63, never into range.
+            auto* const indexp = new DfgAdd{graph, flp, DfgVertex::dtypeForWidth(32)};
+            indexp->lhsp(countp);
+            indexp->rhsp(new DfgConst{graph, flp, 32, bit + 32U - pos});
+            auto* const validp = new DfgLt{graph, flp, DfgVertex::dtypeForWidth(1)};
+            validp->lhsp(indexp);
+            validp->rhsp(new DfgConst{graph, flp, 32, 64});
+            auto* const lowp = new DfgSel{graph, flp, DfgVertex::dtypeForWidth(6)};
+            lowp->fromp(indexp);
+            lowp->lsb(0);
+            auto* const shiftp = new DfgShiftR{graph, flp, seedp->dtypep()};
+            shiftp->lhsp(seedp);
+            shiftp->rhsp(lowp);
+            auto* const slicep = new DfgSel{graph, flp, DfgVertex::dtypeForWidth(bits)};
+            slicep->fromp(shiftp);
+            slicep->lsb(0);
+            auto* const wordp = new DfgCond{graph, flp, slicep->dtypep()};
+            wordp->condp(validp);
+            wordp->thenp(slicep);
+            wordp->elsep(new DfgConst{graph, flp, bits});
+            resultp = resultp ? static_cast<DfgVertex*>(concat(wordp, resultp)) : wordp;
+        }
+        vp->replaceWith(resultp);
+        vp->unlinkDelete(graph);
+        ++applied;
+    }
+    return applied;
+}
 
 // Match LSB first. Stop at the storage boundary; never traverse a variable's
 // drivers or bypass a shared intermediate to make a projection look regular.
@@ -497,7 +571,7 @@ static unsigned fuseTransposeReductions(DfgGraph& graph) {
 
 // Independent of thread partitioning. IDs are local to this snapshot, not
 // addresses or promises that an expression survives subsequent DFG passes.
-static void dumpSentinelDfg(const DfgGraph& graph, const string& phase) {
+static void dumpSentinelDfg(const DfgGraph& graph, const string& phase, bool lineage = false) {
     const string filename = v3Global.debugFilename("sentinel_dfg") + ".json";
     const std::unique_ptr<std::ofstream> osp{V3File::new_ofstream(filename)};
     if (osp->fail()) v3fatal("Can't write " << filename);
@@ -552,6 +626,10 @@ static void dumpSentinelDfg(const DfgGraph& graph, const string& phase) {
     *osp << "\n]}\n";
     osp->close();
     if (osp->fail()) v3fatal("Can't finish writing " << filename);
+    if (lineage) {
+        V3DfgLineage::vertices().swap(ids);
+        V3DfgLineage::snapshot() = filename.substr(filename.find_last_of("/\\") + 1);
+    }
 }
 
 // Extract more combinational logic equations from procedures for better optimization opportunities
@@ -788,6 +866,9 @@ void V3DfgOptimizer::optimize(AstNetlist* netlistp, const string& label) {
     const bool fuseRows = v3Global.constRemoveXs() && v3Global.opt.fDfgPeephole()
                           && v3Global.opt.fDfgPeepholeEnabled("fuse-transpose-reductions");
     uint64_t fused = 0;
+    const bool align = v3Global.constRemoveXs() && v3Global.opt.fDfgPeephole()
+                       && v3Global.opt.fDfgPeepholeEnabled("align-payload");
+    uint64_t aligned = 0;
 
     // Run the optimization phase
     for (AstNode* nodep = netlistp->modulesp(); nodep; nodep = nodep->nextp()) {
@@ -833,6 +914,7 @@ void V3DfgOptimizer::optimize(AstNetlist* netlistp, const string& label) {
             if (packPreds) predicates += packPredicates(*component);
             if (packMux) muxes += packBitwiseMux(*component);
             if (guardMasks) guarded += guardEmptyMasks(*component);
+            if (align) aligned += alignPayloads(*component);
             V3DfgPasses::optimize(*component, ctx);
             // Add back under the main DFG (we will convert everything back in one go)
             dfg->addGraph(*component);
@@ -840,7 +922,11 @@ void V3DfgOptimizer::optimize(AstNetlist* netlistp, const string& label) {
 
         // Convert back to Ast
         if (dumpDfg() >= 8) dfg->dumpDotFilePrefixed(ctx.prefix() + "whole-optimized");
+        if (v3Global.opt.dumpLevel("sentinellineage")) {
+            dumpSentinelDfg(*dfg, label + "-optimized", true);
+        }
         AstModule* const resultModp = V3DfgPasses::dfgToAst(*dfg, ctx);
+        if (v3Global.opt.dumpLevel("sentinellineage")) V3DfgLineage::vertices().clear();
         UASSERT_OBJ(resultModp == modp, modp, "Should be the same module");
     }
     if (packPlanes) V3Stats::addStat("Optimizations, DFG " + label + " packed byte planes", planes);
@@ -852,5 +938,6 @@ void V3DfgOptimizer::optimize(AstNetlist* netlistp, const string& label) {
     }
     if (guardMasks) V3Stats::addStat("Optimizations, DFG " + label + " empty mask guards", guarded);
     if (fuseRows) V3Stats::addStat("Optimizations, DFG " + label + " fused transposes", fused);
+    if (align) V3Stats::addStat("Optimizations, DFG " + label + " aligned payloads", aligned);
     V3Global::dumpCheckGlobalTree("dfg-optimize", 0, dumpTree() >= 3);
 }

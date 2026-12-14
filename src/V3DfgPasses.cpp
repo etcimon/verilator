@@ -1,6 +1,7 @@
 // -*- mode: C++; c-file-style: "cc-mode" -*-
 //*************************************************************************
 // DESCRIPTION: Verilator: Implementations of simple passes over DfgGraph
+// Modified by: Etienne Cimon (opt-in priority scan)
 //
 // Code available from: https://verilator.org
 //
@@ -23,6 +24,7 @@
 #include "V3String.h"
 
 #include <algorithm>
+#include <vector>
 
 VL_DEFINE_DEBUG_FUNCTIONS;
 
@@ -277,6 +279,109 @@ void V3DfgPasses::removeUnused(DfgGraph& dfg) {
     }
 }
 
+namespace {
+// Prove an ordered list of independent bit tests with a constant default.
+// Never follow a variable driver: even a retained intermediate is a read boundary.
+struct PriorityScan final {
+    std::vector<DfgVertex*> keys;
+    std::vector<uint32_t> codes;
+    unsigned budget = 1024;  // Bound revisits of shared OR subgraphs.
+
+    bool guard(DfgVertex* vp, std::vector<DfgVertex*>& bits, unsigned depth = 0) {
+        if (!budget || depth > 62 || vp->width() != 1) return false;
+        --budget;
+        if (auto* const orp = vp->cast<DfgOr>()) {
+            return guard(orp->lhsp(), bits, depth + 1) && guard(orp->rhsp(), bits, depth + 1);
+        }
+        const auto* const selp = vp->cast<DfgSel>();
+        if (!selp || !selp->fromp()->is<DfgVarPacked>() || selp->lsb() >= selp->fromp()->width())
+            return false;
+        if (bits.size() >= 62 || std::find(bits.begin(), bits.end(), vp) != bits.end()) return false;
+        bits.push_back(vp);
+        return true;
+    }
+
+    bool decode(DfgVertex* vp, uint32_t& fallback, unsigned width, unsigned depth = 0) {
+        if (!budget || depth > 62 || vp->width() != width) return false;
+        --budget;
+        if (auto* const cp = vp->cast<DfgConst>()) {
+            if (cp->num().isFourState()) return false;
+            fallback = cp->num().toUInt();
+            return true;
+        }
+        auto* const muxp = vp->cast<DfgCond>();
+        if (!muxp || (depth && vp->hasMultipleSinks())) return false;
+        std::vector<DfgVertex*> bits;
+        if (!guard(muxp->condp(), bits)) return false;
+        const size_t start = keys.size();
+        uint32_t last = 0;
+        if (!decode(muxp->thenp(), last, width, depth + 1)) return false;
+        // The true subtree must test exactly the guard's bits, except that
+        // one untested bit can select its default when all earlier bits are low.
+        for (size_t i = start; i < keys.size(); ++i) {
+            const auto it = std::find(bits.begin(), bits.end(), keys[i]);
+            if (it == bits.end()) return false;
+            bits.erase(it);
+        }
+        if (bits.size() > 1) return false;
+        if (!bits.empty()) {
+            if (keys.size() >= 62
+                || std::find(keys.begin(), keys.end(), bits.front()) != keys.end()) return false;
+            keys.push_back(bits.front());
+            codes.push_back(last);
+        }
+        return decode(muxp->elsep(), fallback, width, depth + 1);
+    }
+
+    bool lower(DfgGraph& graph, DfgVertex* rootp) {
+        uint32_t fallback = 0;
+        const unsigned width = rootp->width();
+        if (width < 3 || width > 16 || !decode(rootp, fallback, width) || keys.size() < 7)
+            return false;
+        const unsigned count = keys.size();
+        const auto* const firstp = keys.front()->cast<DfgSel>();
+        if (firstp->lsb() + 1 < count) return false;
+        for (unsigned i = 0; i < count; ++i) {
+            const auto* const selp = keys[i]->cast<DfgSel>();
+            if (codes[i] != codes[0] + i || selp->fromp() != firstp->fromp()
+                || selp->lsb() != firstp->lsb() - i) return false;
+        }
+        FileLine* const flp = rootp->fileline();
+        // Highest priority at MSB. Two sentinel bits make clog2 return
+        // count + 2 - rank on a hit and exactly 2 on an empty input.
+        // Materializing a mask from scattered scalar reads can cost more than the tree.
+        auto* const keyp = new DfgSel{graph, flp, DfgVertex::dtypeForWidth(count)};
+        keyp->fromp(firstp->fromp());
+        keyp->lsb(firstp->lsb() + 1 - count);
+        auto* const packedp = new DfgConcat{graph, flp, DfgVertex::dtypeForWidth(count + 2)};
+        packedp->lhsp(keyp);
+        packedp->rhsp(new DfgConst{graph, flp, 2, 3});
+        AstNodeDType* const wordp = DfgVertex::dtypeForWidth(32);
+        auto* const logp = new DfgCLog2{graph, flp, wordp};
+        logp->srcp(packedp);
+        auto* const rankp = new DfgSub{graph, flp, wordp};
+        rankp->lhsp(new DfgConst{graph, flp, 32, codes[0] + count + 2});
+        rankp->rhsp(logp);
+        auto* const resultp = new DfgSel{graph, flp, rootp->dtypep()};
+        resultp->fromp(rankp);
+        resultp->lsb(0);
+        if (fallback == codes[0] + count) {
+            rootp->replaceWith(resultp);
+        } else {
+            auto* const emptyp = new DfgEq{graph, flp, DfgVertex::dtypeForWidth(1)};
+            emptyp->lhsp(logp);
+            emptyp->rhsp(new DfgConst{graph, flp, 32, 2});
+            auto* const cp = new DfgCond{graph, flp, rootp->dtypep()};
+            cp->condp(emptyp);
+            cp->thenp(new DfgConst{graph, flp, width, fallback});
+            cp->elsep(resultp);
+            rootp->replaceWith(cp);
+        }
+        return true;
+    }
+};
+}  // namespace
+
 void V3DfgPasses::optimize(DfgGraph& dfg, V3DfgOptimizationContext& ctx) {
     // There is absolutely nothing useful we can do with a graph of size 2 or less
     if (dfg.size() <= 2) return;
@@ -300,6 +405,17 @@ void V3DfgPasses::optimize(DfgGraph& dfg, V3DfgOptimizationContext& ctx) {
     apply(4, "cse0            ", [&]() { cse(dfg, ctx.m_cseContext0); });
     if (v3Global.opt.fDfgPeephole()) {
         apply(4, "peephole        ", [&]() { peephole(dfg, ctx.m_peepholeContext); });
+        if (v3Global.constRemoveXs() && v3Global.opt.fDfgPeepholeEnabled("priority-scan")) {
+            unsigned scans = 0;
+            for (DfgVertex* vp = dfg.opVerticesBeginp(); vp; vp = vp->verticesNext()) {
+                if (vp->is<DfgCond>() && vp->hasSinks() && !vp->findSink<DfgCond>()
+                    && PriorityScan{}.lower(dfg, vp)) ++scans;
+            }
+            if (scans) {
+                V3Stats::addStatSum("Optimizations, DFG " + ctx.prefix() + "priority scans", scans);
+                peephole(dfg, ctx.m_peepholeContext);
+            }
+        }
         // We just did CSE above, so without peephole there is no need to run it again these
         apply(4, "cse1            ", [&]() { cse(dfg, ctx.m_cseContext1); });
     }

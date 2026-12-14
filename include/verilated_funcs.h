@@ -8,6 +8,7 @@
 // Lesser General Public License Version 3 or the Perl Artistic License
 // Version 2.0.
 // SPDX-License-Identifier: LGPL-3.0-only OR Artistic-2.0
+// Modified by: Etienne Cimon (optional three-word variable shift)
 //
 //*************************************************************************
 ///
@@ -1754,6 +1755,17 @@ static inline WDataOutP VL_SHIFTL_WWI(int obits, int lbits, int, WDataOutP owp, 
     const int bit_shift = VL_BITBIT_E(rd);
     if (rd >= static_cast<IData>(obits)) {  // rd may be huge with MSB set
         _vl_words_zero(owp, VL_WORDS_I(obits));
+#if defined(VL_SHORT_SHIFT) && defined(__SIZEOF_INT128__) && defined(__GNUC__)
+    } else if (VL_WORDS_I(obits) == 3 && lbits == obits && !__builtin_constant_p(rd)) {
+        // A variable-length aligned copy is expensive for three words. Read all
+        // inputs before writing and preserve the aligned path's unused high bits.
+        const unsigned __int128 value = (static_cast<unsigned __int128>(lwp[2]) << 64)
+                                        | (static_cast<QData>(lwp[1]) << 32) | lwp[0];
+        const unsigned __int128 shifted = value << rd;
+        owp[0] = static_cast<EData>(shifted);
+        owp[1] = static_cast<EData>(shifted >> 32);
+        owp[2] = static_cast<EData>(shifted >> 64) & (bit_shift ? VL_MASK_E(obits) : ~0U);
+#endif
     } else if (bit_shift == 0) {  // Aligned word shift (<<0,<<32,<<64 etc)
         _vl_words_zero(owp, word_shift);
         _vl_words_copy(owp + word_shift, lwp, VL_WORDS_I(obits) - word_shift);

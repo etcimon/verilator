@@ -1,6 +1,7 @@
 // -*- mode: C++; c-file-style: "cc-mode" -*-
 //*************************************************************************
 // DESCRIPTION: Verilator: Block code ordering
+// Modified by: Etienne Cimon (serial move graph observation)
 //
 // Code available from: https://verilator.org
 //
@@ -823,6 +824,13 @@ class OrderProcess final : VNDeleter {
     AstCFunc* m_pomNewFuncp = nullptr;  // Current function being created
     int m_pomNewStmts = 0;  // Statements in function being created
     V3Graph m_pomGraph;  // Graph of logic elements to move
+    // Snapshot-local IDs only. processMoveDoneOne destroys the incoming edges.
+    struct SerialTrace final {
+        std::unordered_map<const V3GraphVertex*, size_t> ids;
+        std::unique_ptr<std::ofstream> stream;
+        size_t moved = 0;
+    };
+    std::unique_ptr<SerialTrace> m_serialTrace;
     V3List<OrderMoveVertex*> m_pomWaiting;  // List of nodes needing inputs to become ready
     friend class OrderMoveDomScope;
     V3List<OrderMoveDomScope*> m_pomReadyDomScope;  // List of ready domain/scope pairs, by loopId
@@ -1095,6 +1103,38 @@ void OrderProcess::processMove() {
     //           Move logic to ordered active
     //           Any children that have all inputs now ready move from waiting->ready graph
     //           (This may add nodes the for loop directly above needs to detext)
+    if (v3Global.opt.dumpLevel("sentinelserial")) {
+        m_serialTrace.reset(new SerialTrace);
+        SerialTrace& trace = *m_serialTrace;
+        const string filename = v3Global.debugFilename("serial_moves_" + m_tag) + ".json";
+        trace.stream.reset(V3File::new_ofstream(filename));
+        if (trace.stream->fail()) v3fatal("Can't write " << filename);
+        std::ostream& os = *trace.stream;
+        os << "{\"schema\":\"v3-serial-moves-1\",\"region\":\"" << m_tag << "\",\"nodes\":[";
+        std::unordered_map<const AstSenTree*, size_t> domains;
+        std::unordered_map<const AstScope*, size_t> scopes;
+        for (auto* vp = m_pomGraph.verticesBeginp(); vp; vp = vp->verticesNextp()) {
+            trace.ids.emplace(vp, trace.ids.size());
+        }
+        for (auto* vp = m_pomGraph.verticesBeginp(); vp; vp = vp->verticesNextp()) {
+            const size_t id = trace.ids.at(vp);
+            const auto* const logicp = static_cast<OrderMoveVertex*>(vp)->logicp();
+            os << (id ? ",\n" : "\n") << "{\"id\":" << id;
+            if (logicp) {
+                const auto* const domainp = logicp->domainp();
+                os << ",\"domain\":" << domains.emplace(domainp, domains.size()).first->second
+                   << ",\"scope\":" << scopes.emplace(logicp->scopep(), scopes.size()).first->second
+                   << ",\"deleted\":" << (domainp == m_deleteDomainp ? "true" : "false");
+            }
+            os << ",\"deps\":[";
+            for (auto* ep = vp->inBeginp(); ep; ep = ep->inNextp()) {
+                if (ep != vp->inBeginp()) os << ',';
+                os << trace.ids.at(ep->fromp());
+            }
+            os << "]}";
+        }
+        os << "],\"order\":[";
+    }
     processMovePrepReady();
 
     // New domain... another loop
@@ -1129,6 +1169,12 @@ void OrderProcess::processMove() {
     }
     UASSERT(m_pomWaiting.empty(),
             "Didn't converge; nodes waiting, none ready, perhaps some input activations lost.");
+    if (m_serialTrace) {
+        *m_serialTrace->stream << "]}\n";
+        m_serialTrace->stream->close();
+        if (m_serialTrace->stream->fail()) v3fatal("Can't finish serial move snapshot");
+        m_serialTrace.reset();
+    }
     // Cleanup memory
     processMoveClear();
 }
@@ -1161,6 +1207,10 @@ void OrderProcess::processMoveReadyOne(OrderMoveVertex* vertexp) {
 }
 
 void OrderProcess::processMoveDoneOne(OrderMoveVertex* vertexp) {
+    if (m_serialTrace) {
+        *m_serialTrace->stream << (m_serialTrace->moved++ ? "," : "")
+                               << m_serialTrace->ids.at(vertexp);
+    }
     // Move one node from ready to completion
     vertexp->setMoved();
     // Unlink from ready lists

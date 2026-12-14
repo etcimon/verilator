@@ -1,6 +1,7 @@
 // -*- mode: C++; c-file-style: "cc-mode" -*-
 //*************************************************************************
 // DESCRIPTION: Verilator: Convert DfgGraph to AstModule
+// Modified by: Etienne Cimon (opt-in optimized graph origins)
 //
 // Code available from: https://verilator.org
 //
@@ -30,6 +31,7 @@
 #include "verilatedos.h"
 
 #include "V3Dfg.h"
+#include "V3DfgLineage.h"
 #include "V3DfgPasses.h"
 #include "V3UniqueNames.h"
 
@@ -225,6 +227,16 @@ class DfgToAstVisitor final : DfgVisitor {
         iterate(vtxp);
         UASSERT_OBJ(m_resultp, vtxp, "Missing result");
         AstNodeExpr* const resultp = m_resultp;
+        if (m_lineage && !VN_IS(resultp, Const) && !VN_IS(resultp, VarRef)) {
+            // FileLine is cloned by reference through later AST replication.
+            // An inherited location alone does not prove expression equivalence.
+            FileLine* const flp = new FileLine{resultp->fileline()};
+            resultp->fileline(flp);
+            V3DfgLineage::origins().emplace(
+                flp, V3DfgLineage::Origin{V3DfgLineage::snapshot(),
+                                          V3DfgLineage::vertices().at(vtxp), resultp->type(),
+                                          resultp->width(), vtxp->typeName()});
+        }
         m_resultp = nullptr;
         return resultp;
     }
@@ -349,6 +361,7 @@ class DfgToAstVisitor final : DfgVisitor {
 #include "V3Dfg__gen_dfg_to_ast.h"
 
     // Constructor
+    const bool m_lineage = !V3DfgLineage::vertices().empty();
     explicit DfgToAstVisitor(DfgGraph& dfg, V3DfgOptimizationContext& ctx)
         : m_modp{dfg.modulep()}
         , m_ctx{ctx} {

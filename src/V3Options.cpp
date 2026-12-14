@@ -1,6 +1,7 @@
 // -*- mode: C++; c-file-style: "cc-mode" -*-
 //*************************************************************************
 // DESCRIPTION: Verilator: Options parsing
+// Modified by: Etienne Cimon (opt-in aligned payload lowering)
 //
 // Code available from: https://verilator.org
 //
@@ -1947,6 +1948,8 @@ V3Options::V3Options() {
     m_fDfgPeepholeDisabled.emplace("pack-bitwise-mux");
     m_fDfgPeepholeDisabled.emplace("guard-empty-mask");
     m_fDfgPeepholeDisabled.emplace("fuse-transpose-reductions");
+    m_fDfgPeepholeDisabled.emplace("align-payload");
+    m_fDfgPeepholeDisabled.emplace("priority-scan");
 
     m_traceFormat = TraceFormat::VCD;
 
