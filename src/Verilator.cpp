@@ -483,6 +483,13 @@ static void process() {
         // "effectively" activate the same way.)
         if (v3Global.opt.trace()) V3Trace::traceAll(v3Global.rootp());
 
+        // Ownership-closed NBA epoch skipping runs after V3Trace so internal
+        // dirty/settled masks are never traced, while exact resident state
+        // keeps traced values bit-identical on skipped cycles.
+        if (!v3Global.opt.lintOnly() && v3Global.opt.fClockSkipEpoch()) {
+            V3ClkSkip::clkSkipEpochAll(v3Global.rootp());
+        }
+
         if (v3Global.opt.stats()) V3Stats::statsStageAll(v3Global.rootp(), "Scoped");
     }
 

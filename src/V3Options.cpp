@@ -969,6 +969,7 @@ void V3Options::parseOpts(FileLine* fl, int argc, char** argv) {
             else if (item == "wake") m_fWake = false;
             else if (item == "clock-skip") m_fClockSkip = false;
             else if (item == "clock-skip-sink") m_fClockSkipSink = false;
+            else if (item == "clock-skip-epoch") m_fClockSkipEpoch = false;
             else if (item == "split-plan") m_fSplitPlan = false;
             else if (item == "dirty") m_fDirty = false;
             else if (item == "table") m_fTable = false;
@@ -1244,6 +1245,7 @@ void V3Options::parseOptsList(FileLine* fl, const string& optdir, int argc, char
     DECL_OPTION("-fwake", FOnOff, &m_fWake);
     DECL_OPTION("-fclock-skip", FOnOff, &m_fClockSkip);
     DECL_OPTION("-fclock-skip-sink", FOnOff, &m_fClockSkipSink);
+    DECL_OPTION("-fclock-skip-epoch", FOnOff, &m_fClockSkipEpoch);
     DECL_OPTION("-fsplit-plan", FOnOff, &m_fSplitPlan);
     DECL_OPTION("-ftable-slice", FOnOff, &m_fTableSlice);
     DECL_OPTION("-fdirty", FOnOff, &m_fDirty);

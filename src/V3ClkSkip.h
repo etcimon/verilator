@@ -32,6 +32,9 @@ public:
     // Defer pure multi-domain NBA combo whose transitive sinks are strictly
     // narrower than its driving trigger set (e.g. gated-clock next-state).
     static void clkSkipSinkAll(AstNetlist* nodep);
+    // Guard ownership-closed NBA scopes via two-step quiescent sync, pipeline
+    // hold/external-input cascades, and mutual fixed-point settling.
+    static void clkSkipEpochAll(AstNetlist* nodep);
 };
 
 #endif
