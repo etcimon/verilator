@@ -1026,7 +1026,22 @@ private:
 
 public:
     // CONSTRUCTORS
-    explicit DelayedVisitor(AstNetlist* nodep) { iterate(nodep); }
+    explicit DelayedVisitor(AstNetlist* nodep) {
+        // A flagged select saves only one index/value per syntactic NBA. A
+        // rolled loop can execute that site repeatedly before the post region.
+        // Choose the accumulating shadow before lowering ANY write to the
+        // packed variable, including selects preceding the loop.
+        nodep->foreach([&](AstWhile* loopp) {
+            loopp->foreach([&](AstAssignDly* dlyp) {
+                if (AstSel* const selp = VN_CAST(dlyp->lhsp(), Sel)) {
+                    if (AstVarRef* const refp = VN_CAST(selp->fromp(), VarRef)) {
+                        m_simpleDlyVars.insert(refp->varScopep());
+                    }
+                }
+            });
+        });
+        iterate(nodep);
+    }
     ~DelayedVisitor() override {
         V3Stats::addStat("Optimizations, Delayed shared-sets", m_statSharedSet);
         V3Stats::addStat("Optimizations, Delayed array-loop queues", m_statArrayQueues);
