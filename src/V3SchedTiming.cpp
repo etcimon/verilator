@@ -218,7 +218,11 @@ TimingKit prepareTiming(AstNetlist* const netlistp) {
         }
 
         //--------------------
-        void visit(AstNodeExpr*) override {}  // Accelerate
+        void visit(AstNodeExpr* nodep) override {
+            // A select or concatenation on the LHS can hide the written
+            // VarRef. Its combinational readers must run after resume.
+            if (m_gatherVars) iterateChildren(nodep);
+        }
         void visit(AstNode* nodep) override { iterateChildren(nodep); }
 
     public:
